@@ -1,0 +1,20 @@
+// Contrato del servicio de eco usado en las pruebas de interoperabilidad.
+// Espeja los structs `prost` escritos a mano en `examples/echo_server.rs` y
+// `examples/echo_client.rs` — si se toca uno, hay que tocar el otro (v0.1 no
+// tiene codegen, ver el alcance en el README).
+//
+// Sin `package`, para que la ruta del método sea exactamente "/Eco/Invoca".
+
+syntax = "proto3";
+
+message Peticion {
+  string nombre = 1;
+}
+
+message Resultado {
+  string nombre = 1;
+}
+
+service Eco {
+  rpc Invoca(Peticion) returns (Resultado);
+}
