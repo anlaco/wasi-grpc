@@ -12,7 +12,12 @@ categories = ["network-programming", "wasm"]
 path = "src/lib.rs"
 
 [dependencies]
-wasi = { version = "0.14", features = ["std"] }
+# `wasip2` y no `wasi`: la crate `wasi` es solo `pub use wasip2::*;` y su
+# número de versión (0.14.x+wasi-0.2.4) ya no dice la verdad sobre qué
+# release del estándar se usa. Depender de `wasip2` directamente es lo que
+# recomienda bytecodealliance para este target, deja la versión de WASI a la
+# vista, y da versionado 1.0 estable en vez de un 0.x que puede romper.
+wasip2 = { version = "1.0", features = ["std"] }
 
 [dev-dependencies]
 prost = "0.14"

@@ -107,6 +107,29 @@ contra el vector del RFC, HPACK, framing HTTP/2, envoltorio gRPC).
 **Última verificación:** las 3 rondas pasan con wasmtime 46.0.1, rustc
 1.97.1, grpcio 1.82.1 (Python 3.10.12), Linux x86-64.
 
+## Qué versión del estándar
+
+Se depende de la crate **`wasip2`** (no de `wasi`), que es lo que
+recomienda bytecodealliance para el target `wasm32-wasip2`: `wasi` es solo
+`pub use wasip2::*;` y su número de versión ya no refleja qué release de
+WASI se está usando. Con `wasip2` la versión está a la vista en el árbol de
+dependencias — hoy WASI **0.2.12**.
+
+**Por qué no WASI 0.3 (P3)**, aunque la spec salió estable en junio de
+2026: el target `wasm32-wasip3` está en **Tier 3** de Rust — el compilador
+tiene soporte pero el proyecto no lo construye ni lo testea
+automáticamente, y `rustup` no lo ofrece. `wasm32-wasip2` es Tier 2 con
+host tools. Cuando P3 llegue a Tier 2 merece la pena migrar: su async
+nativo para componentes es justo lo que hoy obliga a que esta librería sea
+bloqueante y de una conexión a la vez.
+
+**Por qué no wasm64:** no existe target `wasm64-wasip2`, y no por descuido.
+Lo bloquea
+[component-model#22](https://github.com/WebAssembly/component-model/issues/22)
+— el Component Model todavía no especifica cómo interactúa memory64 con el
+ABI canónico. Memory64 sirve para pasar de 4 GB de memoria lineal, un
+problema que esta librería no tiene.
+
 ## Notas de implementación
 
 Dos cosas que costaron y conviene no re-descubrir:

@@ -4,17 +4,17 @@
 //
 // Los sockets WASI son no-bloqueantes por spec: las operaciones de control
 // (bind/listen/accept) pueden devolver `WouldBlock`, así que se espera con
-// `subscribe()` + `wasi::io::poll::poll` antes de reintentar. Verificado
+// `subscribe()` + `wasip2::io::poll::poll` antes de reintentar. Verificado
 // de punta a punta bajo `wasmtime -S tcp=y -S inherit-network=y` (spike de
 // la sesión que originó este proyecto).
 
 use crate::h2;
-use wasi::io::poll::poll;
-use wasi::io::streams::{InputStream, OutputStream, StreamError};
-use wasi::sockets::instance_network::instance_network;
-use wasi::sockets::network::{IpAddressFamily, IpSocketAddress, Ipv4SocketAddress};
-use wasi::sockets::tcp::{TcpSocket, ErrorCode};
-use wasi::sockets::tcp_create_socket::create_tcp_socket;
+use wasip2::io::poll::poll;
+use wasip2::io::streams::{InputStream, OutputStream, StreamError};
+use wasip2::sockets::instance_network::instance_network;
+use wasip2::sockets::network::{IpAddressFamily, IpSocketAddress, Ipv4SocketAddress};
+use wasip2::sockets::tcp::{TcpSocket, ErrorCode};
+use wasip2::sockets::tcp_create_socket::create_tcp_socket;
 
 /// Errores de red. `Wasi` cubre los de sockets; `Closed`/`Eof` de streams;
 /// `Msg` para problemas de formato (p.ej. dirección IPv4 malformada).
