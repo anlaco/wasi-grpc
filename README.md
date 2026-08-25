@@ -86,26 +86,34 @@ inherit-network=y` el guest no puede tocar la red.
 ## Verificación
 
 El estándar es interoperar con gRPC **real**, no con uno mismo. El script
-`tests/interop_py/verifica.sh` corre tres rondas y las tres deben pasar:
+`tests/interop_py/verifica.sh` corre cuatro rondas y las cuatro deben pasar:
 
 | # | Ronda | Qué prueba |
 |---|-------|-----------|
 | 1 | wasm ↔ wasm | cliente y servidor propios se entienden |
 | 2 | grpcio → wasm | el **servidor** habla gRPC de verdad |
 | 3 | wasm → grpcio | el **cliente** habla gRPC de verdad |
+| 4 | rendimiento | 50 RPCs seguidas: la media por llamada baja de 10 ms |
 
 ```sh
 ./tests/interop_py/verifica.sh
 ```
 
-Cada ronda comprueba en el log del servidor que fue *él* quien atendió la
-petición, no otro proceso que tuviera el puerto.
+Las tres primeras comprueban en el log del servidor que fue *él* quien
+atendió la petición, no otro proceso que tuviera el puerto. La cuarta es la
+regresión del issue #1: mide 50 llamadas sobre la misma conexión y falla si
+la media pasa de 10 ms.
 
-Además, `cargo test --lib` corre 14 tests unitarios en nativo (Huffman
-contra el vector del RFC, HPACK, framing HTTP/2, envoltorio gRPC).
+Las rondas 1 y 3 mandan además un mensaje de 10 KB, que no cabe en una sola
+escritura WASI y ejercita el troceo.
 
-**Última verificación:** las 3 rondas pasan con wasmtime 46.0.1, rustc
-1.97.1, grpcio 1.82.1 (Python 3.10.12), Linux x86-64.
+Además, `cargo test --lib` corre 17 tests unitarios en nativo (Huffman
+contra el vector del RFC, HPACK, framing HTTP/2, envoltorio gRPC, buffer de
+salida).
+
+**Última verificación:** las 4 rondas pasan con wasmtime 46.0.1, rustc
+1.97.1, grpcio 1.83.0, Linux x86-64. Media de la ronda 4: **0,45 ms por
+RPC** (era 82,2 ms antes del buffer de salida).
 
 ## Qué versión del estándar
 
@@ -139,6 +147,20 @@ Dos cosas que costaron y conviene no re-descubrir:
   campos en orden de declaración, así que los streams van declarados *antes*
   que el socket. Si se reordenan, el programa hace trap al terminar aunque
   el RPC haya ido bien.
+- **La salida es bufferizada, y `read_exact` hace flush.** Un
+  `blocking_write_and_flush` por frame deja que Nagle retenga el segundo
+  frame de la RPC 40 ms, esperando el ACK retardado del par: dos veces por
+  llamada, ~82 ms de los ~82,6 medidos (issue #1). No hay `set_nodelay` que
+  valga — **WASI p2 no expone `TCP_NODELAY`**: su interfaz `tcp` solo ofrece
+  keep-alive, hop-limit y tamaños de buffer. La salida se acumula en un
+  buffer y sale junta; `Conn::read_exact` la suelta antes de bloquearse, así
+  que nadie puede quedarse esperando bytes que aún tiene encolados. Ese flush
+  implícito es lo que hace que el camino normal no necesite acordarse de
+  nada: si se quita, vuelve el riesgo de interbloqueo. El único `flush()`
+  explícito está en `responder`, porque el servidor puede no volver a leer.
+  El buffer se entrega en trozos de 4096 bytes, que es lo que
+  `blocking-write-and-flush` admite por spec — antes, un mensaje de más de
+  4 KiB hacía trap («Buffer too large»).
 - **No asumir el orden de los frames.** Un servidor real intercala
   WINDOW_UPDATE, PING y SETTINGS entre HEADERS y DATA. El cliente despacha
   por tipo de frame hasta ver END_STREAM, no por posición.

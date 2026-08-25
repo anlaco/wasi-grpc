@@ -85,6 +85,9 @@ impl Cliente {
         let d = Frame::new(h2::TIPO_DATA, h2::FLAG_END_STREAM, stream, cuerpo);
         self.conn.write_frame(&d)?;
 
+        // Ni un flush aquí: HEADERS y DATA quedan encolados y los suelta
+        // juntos la primera lectura de `leer_respuesta` (issue #1 — los dos
+        // frames en un solo segmento, para que Nagle no retenga el segundo).
         self.leer_respuesta(stream)
     }
 
@@ -263,6 +266,12 @@ impl ConexionServidor {
             trailers,
         );
         self.conn.write_frame(&t)?;
+
+        // El único flush explícito de la librería. El servidor puede no
+        // volver a leer nunca (el cliente hace su llamada y cierra), así que
+        // aquí no vale el flush implícito de `read_exact`: sin esto la
+        // respuesta se quedaría en el buffer. Los tres frames salen juntos.
+        self.conn.flush()?;
         Ok(())
     }
 }

@@ -138,6 +138,56 @@ pub fn connect(addr: &str, port: u16) -> Result<Conn, Error> {
     Ok(Conn::new(socket, is, os))
 }
 
+/// Trozo máximo por escritura. `blocking-write-and-flush` está especificado
+/// como «perform a write of up to 4096 bytes, and then flush» (io.wit), y por
+/// encima de eso el host puede trapear. El troceo no reabre el problema de
+/// Nagle: son segmentos llenos consecutivos, y Nagle solo retiene cuando lo
+/// pendiente es menos de un MSS.
+const MAX_ESCRITURA: usize = 4096;
+
+/// Buffer de salida: acumula los frames de una misma RPC para que salgan en
+/// un solo segmento TCP.
+///
+/// Sin esto, un `blocking_write_and_flush` por frame deja que Nagle retenga el
+/// segundo frame 40 ms esperando el ACK retardado del par — dos veces por RPC
+/// unaria (issue #1). WASI p2 no expone `TCP_NODELAY` (la interfaz `tcp` solo
+/// da keep-alive, hop-limit y tamaños de buffer), así que la única salida es
+/// no darle a Nagle nada que retener.
+///
+/// No depende de WASI a propósito: así se puede probar en nativo con un
+/// sumidero de mentira que cuente cuántas escrituras salen.
+#[derive(Default)]
+pub(crate) struct Salida {
+    buf: Vec<u8>,
+}
+
+impl Salida {
+    fn encola(&mut self, datos: &[u8]) {
+        self.buf.extend_from_slice(datos);
+    }
+
+    fn vacia(&self) -> bool {
+        self.buf.is_empty()
+    }
+
+    /// Entrega lo encolado en trozos de `MAX_ESCRITURA` como mucho y deja el
+    /// buffer vacío. Con un buffer vacío no llama a `escribe` ni una vez.
+    ///
+    /// El buffer se vacía aunque `escribe` falle: si la escritura se rompió,
+    /// esos bytes ya no valen — reintentarlos en el siguiente flush metería
+    /// basura a medio frame en la conexión.
+    fn drena<F>(&mut self, mut escribe: F) -> Result<(), Error>
+    where
+        F: FnMut(&[u8]) -> Result<(), Error>,
+    {
+        let buf = std::mem::take(&mut self.buf);
+        for trozo in buf.chunks(MAX_ESCRITURA) {
+            escribe(trozo)?;
+        }
+        Ok(())
+    }
+}
+
 /// Conexión TCP bufferizada sobre WASI: lee frames HTTP/2 sin asumir que un
 /// `blocking_read` trae un frame completo (la red puede partir/juntar
 /// envíos). Port del patrón de `grpc/conexion.ana`.
@@ -148,7 +198,8 @@ pub fn connect(addr: &str, port: u16) -> Result<Conn, Error> {
 /// streams son hijos del socket, así que van declarados *antes* que él para
 /// que se destruyan primero. No reordenar.
 pub struct Conn {
-    buf: Vec<u8>, // bytes ya leídos pero aún no consumidos
+    buf: Vec<u8>,  // bytes ya leídos pero aún no consumidos
+    out: Salida,   // bytes escritos pero aún no enviados
     is: InputStream,
     os: OutputStream,
     _socket: TcpSocket, // último: sus streams hijos deben morir antes
@@ -156,11 +207,18 @@ pub struct Conn {
 
 impl Conn {
     fn new(socket: TcpSocket, is: InputStream, os: OutputStream) -> Self {
-        Conn { buf: Vec::new(), is, os, _socket: socket }
+        Conn { buf: Vec::new(), out: Salida::default(), is, os, _socket: socket }
     }
 
     /// Lee exactamente `n` bytes, juntando del buffer y de `blocking_read`.
+    ///
+    /// **Suelta lo escrito antes de bloquearse.** Es el flush implícito en el
+    /// que se apoya todo lo demás: nadie puede quedarse esperando una
+    /// respuesta a bytes que todavía tiene encolados, así que el camino normal
+    /// (escribir, luego leer) no necesita acordarse de llamar a `flush` y no
+    /// hay forma de meter un interbloqueo por olvido. No quitar.
     pub fn read_exact(&mut self, n: usize) -> Result<Vec<u8>, Error> {
+        self.flush()?;
         while self.buf.len() < n {
             let mas = self
                 .is
@@ -175,11 +233,27 @@ impl Conn {
         Ok(datos)
     }
 
-    /// Escribe todo y hace flush (una sola `blocking_write_and_flush`).
+    /// **Encola** para enviar: no toca el socket todavía. Los bytes salen en
+    /// el siguiente `flush`, que hace por su cuenta cualquier `read_exact`.
+    ///
+    /// Encolar en vez de escribir es lo que arregla el issue #1: los frames de
+    /// una misma RPC salen en un solo segmento y Nagle no tiene nada que
+    /// retener. Si esto vuelve a escribir directo, vuelven los 40 ms.
     pub fn write_all(&mut self, datos: &[u8]) -> Result<(), Error> {
-        self.os
-            .blocking_write_and_flush(datos)
-            .map_err(from_stream)
+        self.out.encola(datos);
+        Ok(())
+    }
+
+    /// Manda de verdad lo encolado. Solo hace falta llamarlo a mano cuando se
+    /// escribe algo y no se va a leer después (el caso del servidor: responde
+    /// y puede que el cliente cierre sin más).
+    pub fn flush(&mut self) -> Result<(), Error> {
+        if self.out.vacia() {
+            return Ok(());
+        }
+        let os = &self.os;
+        self.out
+            .drena(|trozo| os.blocking_write_and_flush(trozo).map_err(from_stream))
     }
 
     /// Lee un frame HTTP/2 completo (cabecera 9B + payload).
@@ -204,6 +278,58 @@ impl Conn {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Sumidero de mentira: se queda con cada trozo que le pasa `drena`, para
+    /// poder contar **cuántas escrituras** salen, no solo qué bytes.
+    fn recoge(salida: &mut Salida) -> Vec<Vec<u8>> {
+        let mut trozos = Vec::new();
+        salida
+            .drena(|t| {
+                trozos.push(t.to_vec());
+                Ok(())
+            })
+            .unwrap();
+        trozos
+    }
+
+    #[test]
+    fn los_frames_de_una_rpc_salen_en_una_sola_escritura() {
+        // La política del issue #1: HEADERS + DATA + trailers encolados salen
+        // en UN write. Se pone rojo si se trocea de más o se pierde el orden.
+        //
+        // Lo que este test NO puede ver es que `Conn::write_all` siga usando
+        // el buffer: `Conn` envuelve streams WASI y no se instancia en
+        // nativo. Ese camino lo vigila la ronda 4 de `verifica.sh`, y se la
+        // ha visto en rojo (82,177 ms/RPC) devolviendo `write_all` a escribir
+        // directo. Las dos hacen falta.
+        let mut s = Salida::default();
+        s.encola(b"HEADERS");
+        s.encola(b"DATA");
+        s.encola(b"TRAILERS");
+        let trozos = recoge(&mut s);
+        assert_eq!(trozos.len(), 1, "un write por RPC, no uno por frame");
+        assert_eq!(trozos[0], b"HEADERSDATATRAILERS");
+        assert!(s.vacia(), "drena deja el buffer vacío");
+    }
+
+    #[test]
+    fn trocea_a_4096_lo_que_no_cabe() {
+        // `blocking-write-and-flush` está especificado hasta 4096 bytes.
+        let mut s = Salida::default();
+        s.encola(&vec![7u8; 10_000]);
+        let trozos = recoge(&mut s);
+        let tam: Vec<usize> = trozos.iter().map(|t| t.len()).collect();
+        assert_eq!(tam, vec![4096, 4096, 1808]);
+        assert!(trozos.iter().all(|t| t.iter().all(|&b| b == 7)));
+    }
+
+    #[test]
+    fn buffer_vacio_no_escribe_nada() {
+        // Ni un segmento vacío al socket cuando no hay nada pendiente.
+        let mut s = Salida::default();
+        assert!(s.vacia());
+        assert_eq!(recoge(&mut s).len(), 0);
+    }
 
     #[test]
     fn parse_ipv4_ok() {

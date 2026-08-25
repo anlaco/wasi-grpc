@@ -1,5 +1,7 @@
 // Cliente gRPC unario de eco sobre wasi-grpc. Espejo de `echo_server.rs`:
 // llama a `/Eco/Invoca` con un `Peticion{nombre}` y espera `"eco: <nombre>"`.
+// Dos llamadas: una corta y otra de 10 KB, que ejercita el troceo de la
+// escritura (ver issue #1).
 //
 // Correr (con un servidor eco ya escuchando en 127.0.0.1:9100 — el de
 // `echo_server.rs` o el `servidor.py` de tests/interop_py):
@@ -55,5 +57,32 @@ fn main() {
         eprintln!("INESPERADO: se esperaba \"eco: hola\"");
         std::process::exit(1);
     }
+
+    // Segunda llamada, con un mensaje que no cabe en una sola escritura WASI:
+    // `blocking-write-and-flush` está especificado hasta 4096 bytes y el host
+    // trapea por encima («Buffer too large»). Antes de bufferizar la salida
+    // (issue #1) esto reventaba el cliente; ahora `Conn::flush` lo trocea.
+    let grande = "x".repeat(10_000);
+    let pet = Peticion { nombre: grande.clone() };
+    let bytes = match cliente.unaria("/Eco/Invoca", &pet.encode_to_vec()) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("la llamada grande falló: {e}");
+            std::process::exit(1);
+        }
+    };
+    let res = match Resultado::decode(&bytes[..]) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("protobuf ilegible en la llamada grande: {e}");
+            std::process::exit(1);
+        }
+    };
+    println!("respuesta grande: {} bytes", res.nombre.len());
+    if res.nombre != format!("eco: {grande}") {
+        eprintln!("INESPERADO: la respuesta grande no coincide");
+        std::process::exit(1);
+    }
+
     println!("OK");
 }

@@ -5,6 +5,7 @@
 #   1. wasm  <-> wasm    (echo_server.wasm  <- echo_client.wasm)
 #   2. grpcio -> wasm    (echo_server.wasm  <- cliente.py)
 #   3. wasm  -> grpcio   (servidor.py       <- echo_client.wasm)
+#   4. rendimiento       (echo_server.wasm  <- bench_eco.wasm), regresión #1
 #
 # Requiere: wasmtime, grpcio + grpcio-tools de Python. Los stubs *_pb2*.py se
 # generan aquí (están en .gitignore).
@@ -16,6 +17,11 @@ INTEROP="$RAIZ/tests/interop_py"
 EJEMPLOS="$RAIZ/target/wasm32-wasip2/debug/examples"
 WASMTIME_FLAGS=(-S cli -S tcp=y -S inherit-network=y)
 PUERTO=9100
+# Umbral de la ronda 4 (issue #1). Medido en esta máquina: 0,4-1,1 ms/RPC
+# coalescido (varía con la carga), 82,2 ms/RPC con un write por frame. 10 ms
+# es el criterio de «hecho» del issue y cae entre los dos con margen de sobra
+# por los dos lados: ni salta por ruido, ni deja pasar la regresión.
+UMBRAL_MS=10
 TMP="$(mktemp -d)"
 FALLOS=0
 SRV=""
@@ -119,9 +125,33 @@ else
 fi
 para_servidor
 
+# --- Ronda 4: rendimiento (regresión del issue #1) -------------------------
+echo; echo "=== Ronda 4: rendimiento wasm <-> wasm ==="
+wasmtime "${WASMTIME_FLAGS[@]}" "$EJEMPLOS/echo_server.wasm" > "$TMP/r4.log" 2>&1 &
+SRV=$!
+if espera_servidor "$TMP/r4.log"; then
+  if timeout 60 wasmtime "${WASMTIME_FLAGS[@]}" "$EJEMPLOS/bench_eco.wasm" \
+      > "$TMP/r4.bench" 2>&1; then
+    sed 's/^/    /' "$TMP/r4.bench"
+    MEDIA="$(awk -F': ' '/^media_ms:/ {print $2}' "$TMP/r4.bench")"
+    if [ -z "$MEDIA" ]; then
+      fallo "el bench no imprimió media_ms"
+    elif awk -v m="$MEDIA" -v u="$UMBRAL_MS" 'BEGIN { exit !(m < u) }'; then
+      echo "-> OK ($MEDIA ms/RPC < $UMBRAL_MS)"
+    else
+      fallo "$MEDIA ms por RPC, por encima del umbral de $UMBRAL_MS ms: los frames de una misma RPC han vuelto a salir en writes separados (issue #1)"
+    fi
+  else
+    fallo "el bench salió con error"
+  fi
+else
+  fallo "el servidor wasm no arrancó"
+fi
+para_servidor
+
 echo
 if [ "$FALLOS" -eq 0 ]; then
-  echo "Las 3 rondas pasan."
+  echo "Las 4 rondas pasan."
 else
   echo "$FALLOS ronda(s) fallaron."
 fi
