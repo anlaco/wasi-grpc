@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Las tres rondas de verificación de wasi-grpc v0.1. Correr desde cualquier
+# Las cinco rondas de verificación de wasi-grpc. Correr desde cualquier
 # sitio:  ./tests/interop_py/verifica.sh
 #
 #   1. wasm  <-> wasm    (echo_server.wasm  <- echo_client.wasm)
 #   2. grpcio -> wasm    (echo_server.wasm  <- cliente.py)
 #   3. wasm  -> grpcio   (servidor.py       <- echo_client.wasm)
-#   4. rendimiento       (echo_server.wasm  <- bench_eco.wasm), regresión #1
+#   4. rendimiento, mensaje corto      (bench_eco.wasm), regresión #1
+#   5. rendimiento, mensaje > 4096 B   (bench_eco.wasm), regresión #2
 #
 # Requiere: wasmtime, grpcio + grpcio-tools de Python. Los stubs *_pb2*.py se
 # generan aquí (están en .gitignore).
@@ -17,10 +18,11 @@ INTEROP="$RAIZ/tests/interop_py"
 EJEMPLOS="$RAIZ/target/wasm32-wasip2/debug/examples"
 WASMTIME_FLAGS=(-S cli -S tcp=y -S inherit-network=y)
 PUERTO=9100
-# Umbral de la ronda 4 (issue #1). Medido en esta máquina: 0,4-1,1 ms/RPC
-# coalescido (varía con la carga), 82,2 ms/RPC con un write por frame. 10 ms
-# es el criterio de «hecho» del issue y cae entre los dos con margen de sobra
-# por los dos lados: ni salta por ruido, ni deja pasar la regresión.
+# Umbral de las rondas 4 y 5 (issues #1 y #2). Medido en esta máquina:
+# 0,4-1,1 ms/RPC coalescido (varía con la carga), 75-82 ms/RPC con un flush
+# de más (uno por frame en el #1, uno por trozo de 4096 en el #2). 10 ms es
+# el criterio de «hecho» de ambos issues y cae entre los dos con margen de
+# sobra por los dos lados: ni salta por ruido, ni deja pasar la regresión.
 UMBRAL_MS=10
 TMP="$(mktemp -d)"
 FALLOS=0
@@ -125,33 +127,52 @@ else
 fi
 para_servidor
 
-# --- Ronda 4: rendimiento (regresión del issue #1) -------------------------
-echo; echo "=== Ronda 4: rendimiento wasm <-> wasm ==="
-wasmtime "${WASMTIME_FLAGS[@]}" "$EJEMPLOS/echo_server.wasm" > "$TMP/r4.log" 2>&1 &
-SRV=$!
-if espera_servidor "$TMP/r4.log"; then
-  if timeout 60 wasmtime "${WASMTIME_FLAGS[@]}" "$EJEMPLOS/bench_eco.wasm" \
-      > "$TMP/r4.bench" 2>&1; then
-    sed 's/^/    /' "$TMP/r4.bench"
-    MEDIA="$(awk -F': ' '/^media_ms:/ {print $2}' "$TMP/r4.bench")"
-    if [ -z "$MEDIA" ]; then
-      fallo "el bench no imprimió media_ms"
-    elif awk -v m="$MEDIA" -v u="$UMBRAL_MS" 'BEGIN { exit !(m < u) }'; then
-      echo "-> OK ($MEDIA ms/RPC < $UMBRAL_MS)"
+# Shared by rounds 4 and 5: run bench_eco with a given extra-byte payload
+# size and check its reported media_ms against a threshold. `id` names the
+# round's log files, `titulo` is what gets echoed, `regresion` is the issue
+# named in the failure message.
+ronda_rendimiento() {
+  local id="$1" titulo="$2" extra_bytes="$3" umbral="$4" regresion="$5"
+  echo; echo "=== $titulo ==="
+  wasmtime "${WASMTIME_FLAGS[@]}" "$EJEMPLOS/echo_server.wasm" > "$TMP/$id.log" 2>&1 &
+  SRV=$!
+  if espera_servidor "$TMP/$id.log"; then
+    if timeout 60 wasmtime "${WASMTIME_FLAGS[@]}" "$EJEMPLOS/bench_eco.wasm" "$extra_bytes" \
+        > "$TMP/$id.bench" 2>&1; then
+      sed 's/^/    /' "$TMP/$id.bench"
+      MEDIA="$(awk -F': ' '/^media_ms:/ {print $2}' "$TMP/$id.bench")"
+      if [ -z "$MEDIA" ]; then
+        fallo "el bench no imprimió media_ms ($id)"
+      elif awk -v m="$MEDIA" -v u="$umbral" 'BEGIN { exit !(m < u) }'; then
+        echo "-> OK ($MEDIA ms/RPC < $umbral)"
+      else
+        fallo "$MEDIA ms por RPC, por encima del umbral de $umbral ms: $regresion"
+      fi
     else
-      fallo "$MEDIA ms por RPC, por encima del umbral de $UMBRAL_MS ms: los frames de una misma RPC han vuelto a salir en writes separados (issue #1)"
+      fallo "el bench salió con error ($id)"
     fi
   else
-    fallo "el bench salió con error"
+    fallo "el servidor wasm no arrancó ($id)"
   fi
-else
-  fallo "el servidor wasm no arrancó"
-fi
-para_servidor
+  para_servidor
+}
+
+# --- Ronda 4: rendimiento, mensaje corto (regresión del issue #1) ---------
+ronda_rendimiento r4 "Ronda 4: rendimiento wasm <-> wasm (mensaje corto)" 0 "$UMBRAL_MS" \
+  "los frames de una misma RPC han vuelto a salir en writes separados (issue #1)"
+
+# --- Ronda 5: rendimiento, mensaje > 4096 bytes (regresión del issue #2) --
+# El issue #1 se cerró troceando la salida a 4096 bytes, pero con un flush
+# por trozo: por encima de ese tamaño Nagle volvía a retener ~40 ms por
+# trozo de más. La ronda 4 nunca cruzaba ese tamaño (mensaje corto) y las
+# rondas 1 y 3 mandan un mensaje grande sin cronometrarlo — ninguna cruzaba
+# las dos cosas. Esta sí: 10000 bytes extra, mismo umbral.
+ronda_rendimiento r5 "Ronda 5: rendimiento wasm <-> wasm (mensaje > 4096 bytes)" 10000 "$UMBRAL_MS" \
+  "por encima de 4096 bytes ha vuelto a haber un flush por trozo (issue #2)"
 
 echo
 if [ "$FALLOS" -eq 0 ]; then
-  echo "Las 4 rondas pasan."
+  echo "Las 5 rondas pasan."
 else
   echo "$FALLOS ronda(s) fallaron."
 fi

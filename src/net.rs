@@ -13,7 +13,7 @@ use wasip2::io::poll::poll;
 use wasip2::io::streams::{InputStream, OutputStream, StreamError};
 use wasip2::sockets::instance_network::instance_network;
 use wasip2::sockets::network::{IpAddressFamily, IpSocketAddress, Ipv4SocketAddress};
-use wasip2::sockets::tcp::{TcpSocket, ErrorCode};
+use wasip2::sockets::tcp::{ErrorCode, TcpSocket};
 use wasip2::sockets::tcp_create_socket::create_tcp_socket;
 
 /// Errores de red. `Wasi` cubre los de sockets; `Closed`/`Eof` de streams;
@@ -53,7 +53,9 @@ fn parse_ipv4(s: &str) -> Result<[u8; 4], Error> {
     }
     let mut o = [0u8; 4];
     for (i, p) in parts.iter().enumerate() {
-        o[i] = p.parse().map_err(|_| Error::Msg(format!("octeto no válido: {p}")))?;
+        o[i] = p
+            .parse()
+            .map_err(|_| Error::Msg(format!("octeto no válido: {p}")))?;
     }
     Ok(o)
 }
@@ -138,53 +140,108 @@ pub fn connect(addr: &str, port: u16) -> Result<Conn, Error> {
     Ok(Conn::new(socket, is, os))
 }
 
-/// Trozo máximo por escritura. `blocking-write-and-flush` está especificado
-/// como «perform a write of up to 4096 bytes, and then flush» (io.wit), y por
-/// encima de eso el host puede trapear. El troceo no reabre el problema de
-/// Nagle: son segmentos llenos consecutivos, y Nagle solo retiene cuando lo
-/// pendiente es menos de un MSS.
-const MAX_ESCRITURA: usize = 4096;
+/// A destination `OutputBuffer::drain` can push bytes into. Abstracts over
+/// `wasi:io/streams` `output-stream` so `OutputBuffer` stays testable in
+/// native code without a real WASI stream — see the unit tests below.
+pub(crate) trait Sink {
+    /// Bytes `write` may accept right now without blocking. `Ok(0)` means
+    /// the caller must call `wait_ready` before retrying.
+    fn check_write(&self) -> Result<usize, Error>;
+    /// Write without flushing. Precondition: `data.len()` is at most the
+    /// last value `check_write` returned.
+    fn write(&self, data: &[u8]) -> Result<(), Error>;
+    /// Blocks until `check_write` would return more than 0.
+    fn wait_ready(&self);
+    /// Flushes everything written since the last flush, once, and blocks
+    /// until it completes.
+    fn flush(&self) -> Result<(), Error>;
+}
 
-/// Buffer de salida: acumula los frames de una misma RPC para que salgan en
-/// un solo segmento TCP.
+impl Sink for &OutputStream {
+    fn check_write(&self) -> Result<usize, Error> {
+        OutputStream::check_write(*self)
+            .map(|n| n as usize)
+            .map_err(from_stream)
+    }
+
+    fn write(&self, data: &[u8]) -> Result<(), Error> {
+        OutputStream::write(*self, data).map_err(from_stream)
+    }
+
+    fn wait_ready(&self) {
+        let p = self.subscribe();
+        poll(&[&p]);
+    }
+
+    fn flush(&self) -> Result<(), Error> {
+        self.blocking_flush().map_err(from_stream)
+    }
+}
+
+/// Output buffer: accumulates the frames of one RPC so they leave as a
+/// single TCP segment.
 ///
-/// Sin esto, un `blocking_write_and_flush` por frame deja que Nagle retenga el
-/// segundo frame 40 ms esperando el ACK retardado del par — dos veces por RPC
-/// unaria (issue #1). WASI p2 no expone `TCP_NODELAY` (la interfaz `tcp` solo
-/// da keep-alive, hop-limit y tamaños de buffer), así que la única salida es
-/// no darle a Nagle nada que retener.
+/// Without this, one `blocking_write_and_flush` per frame lets Nagle hold
+/// the second frame for ~40 ms waiting on the peer's delayed ACK — twice per
+/// unary RPC (issue #1). WASI p2 doesn't expose `TCP_NODELAY` (its `tcp`
+/// interface only gives keep-alive, hop-limit and buffer sizes), so the only
+/// way out is to never give Nagle anything to hold.
 ///
-/// No depende de WASI a propósito: así se puede probar en nativo con un
-/// sumidero de mentira que cuente cuántas escrituras salen.
+/// Doesn't depend on WASI on purpose: that's what lets it be tested in
+/// native code, against a fake `Sink` that counts how many writes and
+/// flushes actually happen.
 #[derive(Default)]
-pub(crate) struct Salida {
+pub(crate) struct OutputBuffer {
     buf: Vec<u8>,
 }
 
-impl Salida {
-    fn encola(&mut self, datos: &[u8]) {
-        self.buf.extend_from_slice(datos);
+impl OutputBuffer {
+    fn queue(&mut self, data: &[u8]) {
+        self.buf.extend_from_slice(data);
     }
 
-    fn vacia(&self) -> bool {
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
         self.buf.is_empty()
     }
 
-    /// Entrega lo encolado en trozos de `MAX_ESCRITURA` como mucho y deja el
-    /// buffer vacío. Con un buffer vacío no llama a `escribe` ni una vez.
+    /// Flushes everything queued, in as many `Sink::write` calls as
+    /// `check_write` permits, ending in a single `Sink::flush`. Leaves the
+    /// buffer empty. With an empty buffer, never touches `sink` at all.
     ///
-    /// El buffer se vacía aunque `escribe` falle: si la escritura se rompió,
-    /// esos bytes ya no valen — reintentarlos en el siguiente flush metería
-    /// basura a medio frame en la conexión.
-    fn drena<F>(&mut self, mut escribe: F) -> Result<(), Error>
-    where
-        F: FnMut(&[u8]) -> Result<(), Error>,
-    {
+    /// **One flush per drain, not one per chunk, is the fix for issue #2.**
+    /// A prior version chunked to a fixed 4096 bytes and called
+    /// `blocking_write_and_flush` — write-and-flush — per chunk. Each of
+    /// those flushes pushes its chunk out and blocks until it lands, so the
+    /// next chunk goes out with the previous one still unacked and under a
+    /// full segment from Nagle's point of view: exactly the condition Nagle
+    /// holds a segment for, ~40 ms per gap. Chunking by whatever
+    /// `check_write` currently permits and flushing only once means every
+    /// chunk after the first reaches the socket before any flush is
+    /// requested, so the kernel sees one write to coalesce, not several
+    /// separated by a flush each.
+    ///
+    /// The buffer is cleared even if `write` or `flush` fails: if the write
+    /// broke partway, those bytes are no longer valid — retrying them on the
+    /// next drain would splice garbage into a half-sent frame.
+    fn drain(&mut self, sink: &impl Sink) -> Result<(), Error> {
         let buf = std::mem::take(&mut self.buf);
-        for trozo in buf.chunks(MAX_ESCRITURA) {
-            escribe(trozo)?;
+        if buf.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        let mut rest = &buf[..];
+        while !rest.is_empty() {
+            let allowed = loop {
+                match sink.check_write()? {
+                    0 => sink.wait_ready(),
+                    n => break n,
+                }
+            };
+            let n = allowed.min(rest.len());
+            sink.write(&rest[..n])?;
+            rest = &rest[n..];
+        }
+        sink.flush()
     }
 }
 
@@ -198,8 +255,8 @@ impl Salida {
 /// streams son hijos del socket, así que van declarados *antes* que él para
 /// que se destruyan primero. No reordenar.
 pub struct Conn {
-    buf: Vec<u8>,  // bytes ya leídos pero aún no consumidos
-    out: Salida,   // bytes escritos pero aún no enviados
+    buf: Vec<u8>,      // bytes ya leídos pero aún no consumidos
+    out: OutputBuffer, // bytes escritos pero aún no enviados
     is: InputStream,
     os: OutputStream,
     _socket: TcpSocket, // último: sus streams hijos deben morir antes
@@ -207,7 +264,13 @@ pub struct Conn {
 
 impl Conn {
     fn new(socket: TcpSocket, is: InputStream, os: OutputStream) -> Self {
-        Conn { buf: Vec::new(), out: Salida::default(), is, os, _socket: socket }
+        Conn {
+            buf: Vec::new(),
+            out: OutputBuffer::default(),
+            is,
+            os,
+            _socket: socket,
+        }
     }
 
     /// Lee exactamente `n` bytes, juntando del buffer y de `blocking_read`.
@@ -240,7 +303,7 @@ impl Conn {
     /// una misma RPC salen en un solo segmento y Nagle no tiene nada que
     /// retener. Si esto vuelve a escribir directo, vuelven los 40 ms.
     pub fn write_all(&mut self, datos: &[u8]) -> Result<(), Error> {
-        self.out.encola(datos);
+        self.out.queue(datos);
         Ok(())
     }
 
@@ -248,12 +311,7 @@ impl Conn {
     /// escribe algo y no se va a leer después (el caso del servidor: responde
     /// y puede que el cliente cierre sin más).
     pub fn flush(&mut self) -> Result<(), Error> {
-        if self.out.vacia() {
-            return Ok(());
-        }
-        let os = &self.os;
-        self.out
-            .drena(|trozo| os.blocking_write_and_flush(trozo).map_err(from_stream))
+        self.out.drain(&&self.os)
     }
 
     /// Lee un frame HTTP/2 completo (cabecera 9B + payload).
@@ -278,18 +336,46 @@ impl Conn {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
 
-    /// Sumidero de mentira: se queda con cada trozo que le pasa `drena`, para
-    /// poder contar **cuántas escrituras** salen, no solo qué bytes.
-    fn recoge(salida: &mut Salida) -> Vec<Vec<u8>> {
-        let mut trozos = Vec::new();
-        salida
-            .drena(|t| {
-                trozos.push(t.to_vec());
-                Ok(())
-            })
-            .unwrap();
-        trozos
+    /// Fake `Sink`: records every chunk passed to `write`, how many times
+    /// `flush` was called, and hands out `check_write` in fixed-size
+    /// permits — so a test can see both what `OutputBuffer::drain` sends and
+    /// how it's grouped into flushes, without touching a real WASI stream.
+    struct FakeSink {
+        permit: usize,
+        chunks: RefCell<Vec<Vec<u8>>>,
+        flushes: RefCell<u32>,
+    }
+
+    impl FakeSink {
+        fn new(permit: usize) -> Self {
+            FakeSink {
+                permit,
+                chunks: RefCell::new(Vec::new()),
+                flushes: RefCell::new(0),
+            }
+        }
+    }
+
+    impl Sink for FakeSink {
+        fn check_write(&self) -> Result<usize, Error> {
+            Ok(self.permit)
+        }
+
+        fn write(&self, data: &[u8]) -> Result<(), Error> {
+            self.chunks.borrow_mut().push(data.to_vec());
+            Ok(())
+        }
+
+        fn wait_ready(&self) {
+            unreachable!("check_write siempre da permit > 0 en este fake");
+        }
+
+        fn flush(&self) -> Result<(), Error> {
+            *self.flushes.borrow_mut() += 1;
+            Ok(())
+        }
     }
 
     #[test]
@@ -302,33 +388,64 @@ mod tests {
         // nativo. Ese camino lo vigila la ronda 4 de `verifica.sh`, y se la
         // ha visto en rojo (82,177 ms/RPC) devolviendo `write_all` a escribir
         // directo. Las dos hacen falta.
-        let mut s = Salida::default();
-        s.encola(b"HEADERS");
-        s.encola(b"DATA");
-        s.encola(b"TRAILERS");
-        let trozos = recoge(&mut s);
-        assert_eq!(trozos.len(), 1, "un write por RPC, no uno por frame");
-        assert_eq!(trozos[0], b"HEADERSDATATRAILERS");
-        assert!(s.vacia(), "drena deja el buffer vacío");
+        let mut s = OutputBuffer::default();
+        s.queue(b"HEADERS");
+        s.queue(b"DATA");
+        s.queue(b"TRAILERS");
+        let sink = FakeSink::new(4096);
+        s.drain(&sink).unwrap();
+        let chunks = sink.chunks.into_inner();
+        assert_eq!(chunks.len(), 1, "un write por RPC, no uno por frame");
+        assert_eq!(chunks[0], b"HEADERSDATATRAILERS");
+        assert!(s.is_empty(), "drain deja el buffer vacío");
     }
 
     #[test]
-    fn trocea_a_4096_lo_que_no_cabe() {
-        // `blocking-write-and-flush` está especificado hasta 4096 bytes.
-        let mut s = Salida::default();
-        s.encola(&vec![7u8; 10_000]);
-        let trozos = recoge(&mut s);
-        let tam: Vec<usize> = trozos.iter().map(|t| t.len()).collect();
+    fn trocea_lo_que_no_cabe_en_un_permit() {
+        // Con un host que solo admite 4096 bytes por `write` (el límite real
+        // de `blocking-write-and-flush`), un buffer más grande se manda en
+        // varios `write`... pero con un único `flush` al final: ver el
+        // siguiente test.
+        let mut s = OutputBuffer::default();
+        s.queue(&vec![7u8; 10_000]);
+        let sink = FakeSink::new(4096);
+        s.drain(&sink).unwrap();
+        let chunks = sink.chunks.into_inner();
+        let tam: Vec<usize> = chunks.iter().map(|c| c.len()).collect();
         assert_eq!(tam, vec![4096, 4096, 1808]);
-        assert!(trozos.iter().all(|t| t.iter().all(|&b| b == 7)));
+        assert!(chunks.iter().all(|c| c.iter().all(|&b| b == 7)));
+    }
+
+    #[test]
+    fn single_flush_even_when_chunked() {
+        // El arreglo real del issue #2: un buffer de 10 KB con un permit de
+        // 4096 se trocea en varios `write`, pero solo se pide **un** flush.
+        // Con el código anterior (un `blocking_write_and_flush` — write y
+        // flush juntos — por trozo) esto daba 3 flushes, no 1: eso es lo que
+        // le daba a Nagle un hueco para retener cada trozo salvo el primero.
+        // Este test se pone en rojo si `drain` vuelve a flushear por trozo.
+        let mut s = OutputBuffer::default();
+        s.queue(&vec![7u8; 10_000]);
+        let sink = FakeSink::new(4096);
+        s.drain(&sink).unwrap();
+        assert_eq!(sink.chunks.borrow().len(), 3, "sigue troceando en 3 writes");
+        assert_eq!(
+            *sink.flushes.borrow(),
+            1,
+            "un solo flush para todo el buffer, no uno por trozo"
+        );
     }
 
     #[test]
     fn buffer_vacio_no_escribe_nada() {
-        // Ni un segmento vacío al socket cuando no hay nada pendiente.
-        let mut s = Salida::default();
-        assert!(s.vacia());
-        assert_eq!(recoge(&mut s).len(), 0);
+        // Ni un segmento vacío al socket, ni un flush, cuando no hay nada
+        // pendiente.
+        let mut s = OutputBuffer::default();
+        assert!(s.is_empty());
+        let sink = FakeSink::new(4096);
+        s.drain(&sink).unwrap();
+        assert_eq!(sink.chunks.into_inner().len(), 0);
+        assert_eq!(*sink.flushes.borrow(), 0);
     }
 
     #[test]
