@@ -8,12 +8,18 @@
 // intercalados se tragan y se contestan con ACK, igual que en Ana.
 
 use crate::h2::{self, Frame};
-use crate::hpack;
+use crate::hpack::{self, Campo};
 use crate::net::{self, Conn};
 
 /// Prefijo gRPC de 5 bytes: flag de compresión (0) + longitud big-endian.
 fn prefijo_grpc(len: usize) -> [u8; 5] {
-    [0, (len >> 24) as u8, (len >> 16) as u8, (len >> 8) as u8, len as u8]
+    [
+        0,
+        (len >> 24) as u8,
+        (len >> 16) as u8,
+        (len >> 8) as u8,
+        len as u8,
+    ]
 }
 
 /// Envuelve un mensaje protobuf en su frame de datos gRPC (prefijo + msg).
@@ -33,6 +39,97 @@ fn desenfundar(data: &[u8]) -> Result<&[u8], net::Error> {
         )));
     }
     Ok(&data[5..])
+}
+
+/// Error de una llamada `unaria`: separa el fallo de **transporte**
+/// (`net::Error` — el socket, un RST_STREAM, un GOAWAY) del error de
+/// **aplicación** que un servidor gRPC manda con `grpc-status`/
+/// `grpc-message` en unas cabeceras de fin de stream. Un servidor real
+/// puede mandar el segundo sin un solo frame DATA (respuesta
+/// *trailers-only*, legítima en gRPC para un error) — issue #4: antes de
+/// este tipo, esa respuesta se leía como si el stream se hubiera cerrado
+/// sin traer mensaje, indistinguible de un fallo de transporte.
+#[derive(Debug)]
+pub enum Error {
+    Transporte(net::Error),
+    /// `codigo` es el valor crudo de `grpc-status` (0 = OK; los códigos de
+    /// error están en https://grpc.io/docs/guides/status-codes/).
+    Aplicacion { codigo: u32, mensaje: String },
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::Transporte(e) => write!(f, "{e}"),
+            Error::Aplicacion { codigo, mensaje } => {
+                write!(f, "error de aplicación gRPC {codigo}: {mensaje}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<net::Error> for Error {
+    fn from(e: net::Error) -> Self {
+        Error::Transporte(e)
+    }
+}
+
+/// `grpc-status`/`grpc-message` encontrados en un bloque de cabeceras
+/// (HEADERS de respuesta o trailers). `None` si el bloque no trae
+/// `grpc-status` — así distingue "no hay veredicto en este HEADERS" de
+/// "el veredicto es OK".
+struct Veredicto {
+    codigo: u32,
+    mensaje: String,
+}
+
+/// Recorre los campos HPACK de `payload` buscando `grpc-status` (obligatorio
+/// para que haya veredicto) y `grpc-message` (opcional). No usa la tabla
+/// dinámica (v0.1 no la mantiene, ver módulo `hpack`), igual que el resto
+/// del cliente.
+fn busca_veredicto(payload: &[u8]) -> Option<Veredicto> {
+    let mut codigo: Option<u32> = None;
+    let mut mensaje = String::new();
+    let mut pos = 0;
+    while pos < payload.len() {
+        match hpack::decodifica_campo(payload, pos) {
+            Some((Campo::Cabecera(n, v), sig)) => {
+                if n == "grpc-status" {
+                    codigo = v.parse().ok();
+                } else if n == "grpc-message" {
+                    mensaje = decodifica_grpc_message(&v);
+                }
+                pos = sig;
+            }
+            Some((Campo::SizeUpdate, sig)) => pos = sig,
+            None => break,
+        }
+    }
+    codigo.map(|codigo| Veredicto { codigo, mensaje })
+}
+
+/// `grpc-message` va percent-encoded (grpc-over-HTTP2 §"Requests" — igual
+/// que en las respuestas): decodifica `%XX`; deja el resto tal cual, y si
+/// un `%` no va seguido de dos hex válidos lo copia literal en vez de
+/// fallar — es un mensaje humano, no hace falta ser estricto.
+fn decodifica_grpc_message(v: &str) -> String {
+    let bytes = v.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(byte) = u8::from_str_radix(&v[i + 1..i + 3], 16) {
+                out.push(byte);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 // ---------------------------------------------------------------------------
@@ -59,12 +156,16 @@ impl Cliente {
         if rf.tipo == h2::TIPO_SETTINGS && rf.marca == 0 {
             conn.write_frame(&Frame::new(h2::TIPO_SETTINGS, h2::FLAG_ACK, 0, Vec::new()))?;
         }
-        Ok(Cliente { conn, stream: 1, autoridad: format!("{addr}:{port}") })
+        Ok(Cliente {
+            conn,
+            stream: 1,
+            autoridad: format!("{addr}:{port}"),
+        })
     }
 
     /// Llamada unaria: manda HEADERS + DATA, lee la respuesta (HEADERS +
     /// DATA + trailers) y devuelve el payload protobuf de la respuesta.
-    pub fn unaria(&mut self, path: &str, req: &[u8]) -> Result<Vec<u8>, net::Error> {
+    pub fn unaria(&mut self, path: &str, req: &[u8]) -> Result<Vec<u8>, Error> {
         let stream = self.stream;
         self.stream += 2;
 
@@ -95,15 +196,26 @@ impl Cliente {
     /// protobuf. No asume un orden fijo de frames: un servidor real (grpcio)
     /// intercala WINDOW_UPDATE, PING y SETTINGS entre HEADERS y DATA, así que
     /// se despacha por tipo en vez de leer posiciones.
-    fn leer_respuesta(&mut self, stream: u32) -> Result<Vec<u8>, net::Error> {
+    ///
+    /// Cualquier HEADERS de este stream se mira por si trae `grpc-status`:
+    /// puede ser el HEADERS inicial de una respuesta *trailers-only* (sin
+    /// DATA — un error sin mensaje, issue #4) o los trailers de cierre de
+    /// una respuesta normal. Solo un `grpc-status` distinto de `0` corta la
+    /// llamada; `0` (o ausencia de `grpc-status`, p.ej. en el HEADERS
+    /// inicial de una respuesta con cuerpo) no cambia nada.
+    fn leer_respuesta(&mut self, stream: u32) -> Result<Vec<u8>, Error> {
         let mut cuerpo: Vec<u8> = Vec::new();
         let mut visto_data = false;
         loop {
             let rf = self.conn.read_frame()?;
             match rf.tipo {
                 h2::TIPO_SETTINGS if rf.marca == 0 => {
-                    self.conn
-                        .write_frame(&Frame::new(h2::TIPO_SETTINGS, h2::FLAG_ACK, 0, Vec::new()))?;
+                    self.conn.write_frame(&Frame::new(
+                        h2::TIPO_SETTINGS,
+                        h2::FLAG_ACK,
+                        0,
+                        Vec::new(),
+                    ))?;
                 }
                 h2::TIPO_PING if rf.marca == 0 => {
                     // PING ACK: mismos 8 bytes de payload, stream 0, flag ACK.
@@ -126,6 +238,14 @@ impl Cliente {
                     }
                 }
                 h2::TIPO_HEADERS if rf.stream == stream => {
+                    if let Some(v) = busca_veredicto(&rf.payload) {
+                        if v.codigo != 0 {
+                            return Err(Error::Aplicacion {
+                                codigo: v.codigo,
+                                mensaje: v.mensaje,
+                            });
+                        }
+                    }
                     // HEADERS de respuesta o trailers; los trailers cierran.
                     if rf.marca & h2::FLAG_END_STREAM != 0 {
                         break;
@@ -134,10 +254,11 @@ impl Cliente {
                 h2::TIPO_RST_STREAM if rf.stream == stream => {
                     return Err(net::Error::Msg(format!(
                         "el servidor cortó el stream {stream} (RST_STREAM)"
-                    )));
+                    ))
+                    .into());
                 }
                 h2::TIPO_GOAWAY => {
-                    return Err(net::Error::Msg("el servidor mandó GOAWAY".to_string()));
+                    return Err(net::Error::Msg("el servidor mandó GOAWAY".to_string()).into());
                 }
                 // SETTINGS ACK, PING ACK, WINDOW_UPDATE, PRIORITY, frames de
                 // otros streams: irrelevantes para esta llamada.
@@ -147,7 +268,8 @@ impl Cliente {
         if !visto_data {
             return Err(net::Error::Msg(format!(
                 "el stream {stream} cerró sin traer mensaje"
-            )));
+            ))
+            .into());
         }
         Ok(cuerpo)
     }
@@ -204,13 +326,21 @@ impl ConexionServidor {
             let rf = self.conn.read_frame()?;
             match rf.tipo {
                 h2::TIPO_SETTINGS if rf.marca == 0 => {
-                    self.conn
-                        .write_frame(&Frame::new(h2::TIPO_SETTINGS, h2::FLAG_ACK, 0, Vec::new()))?;
+                    self.conn.write_frame(&Frame::new(
+                        h2::TIPO_SETTINGS,
+                        h2::FLAG_ACK,
+                        0,
+                        Vec::new(),
+                    ))?;
                 }
                 h2::TIPO_SETTINGS => { /* ACK del servidor: ignorar */ }
                 h2::TIPO_PING if rf.marca == 0 => {
-                    self.conn
-                        .write_frame(&Frame::new(h2::TIPO_PING, h2::FLAG_ACK, 0, rf.payload.clone()))?;
+                    self.conn.write_frame(&Frame::new(
+                        h2::TIPO_PING,
+                        h2::FLAG_ACK,
+                        0,
+                        rf.payload.clone(),
+                    ))?;
                 }
                 h2::TIPO_PING => { /* PING ACK del cliente: ignorar */ }
                 h2::TIPO_HEADERS => {
@@ -240,7 +370,11 @@ impl ConexionServidor {
                 _ => { /* WINDOW_UPDATE, PRIORITY, etc.: ignorar en v0.1 */ }
             }
         }
-        Ok(Peticion { stream, path, cuerpo })
+        Ok(Peticion {
+            stream,
+            path,
+            cuerpo,
+        })
     }
 
     /// Responde a una petición: HEADERS `:status 200` + content-type, DATA
@@ -298,5 +432,56 @@ mod tests {
     #[test]
     fn desenfundar_corto_falla() {
         assert!(desenfundar(&[0, 1, 2, 3]).is_err());
+    }
+
+    // --- issue #4: trailers-only (grpc-status/grpc-message sin DATA) ------
+
+    #[test]
+    fn veredicto_error_sin_data() {
+        // El bloque de cabeceras que manda un servidor real en una
+        // respuesta trailers-only: :status + content-type + grpc-status +
+        // grpc-message, todo en el único HEADERS que cierra el stream. Si
+        // esto no se leyera, `leer_respuesta` lo trataría como "cerró sin
+        // traer mensaje" en vez de como el error 13 que es (issue #4).
+        let mut cab = Vec::new();
+        cab.extend_from_slice(&hpack::codifica_campo(":status", "200"));
+        cab.extend_from_slice(&hpack::codifica_campo("content-type", "application/grpc"));
+        cab.extend_from_slice(&hpack::codifica_campo("grpc-status", "13"));
+        cab.extend_from_slice(&hpack::codifica_campo(
+            "grpc-message",
+            "boom: fallo simulado",
+        ));
+        let v = busca_veredicto(&cab).expect("debe encontrar grpc-status");
+        assert_eq!(v.codigo, 13);
+        assert_eq!(v.mensaje, "boom: fallo simulado");
+    }
+
+    #[test]
+    fn veredicto_ok_no_es_error() {
+        // Los trailers normales de éxito (grpc-status 0, como manda
+        // `ConexionServidor::responder`) siguen sin mensaje: hay veredicto,
+        // pero no es un error.
+        let mut cab = Vec::new();
+        cab.extend_from_slice(&hpack::codifica_campo("grpc-status", "0"));
+        let v = busca_veredicto(&cab).expect("debe encontrar grpc-status");
+        assert_eq!(v.codigo, 0);
+    }
+
+    #[test]
+    fn veredicto_ausente_sin_grpc_status() {
+        // El HEADERS inicial de una respuesta con cuerpo (:status +
+        // content-type, sin grpc-status): no hay veredicto todavía.
+        let mut cab = Vec::new();
+        cab.extend_from_slice(&hpack::codifica_campo(":status", "200"));
+        cab.extend_from_slice(&hpack::codifica_campo("content-type", "application/grpc"));
+        assert!(busca_veredicto(&cab).is_none());
+    }
+
+    #[test]
+    fn grpc_message_percent_decode() {
+        assert_eq!(decodifica_grpc_message("hola%20mundo"), "hola mundo");
+        assert_eq!(decodifica_grpc_message("sin escapes"), "sin escapes");
+        // '%' sin dos hex detrás: se copia literal, no se rompe.
+        assert_eq!(decodifica_grpc_message("100% seguro"), "100% seguro");
     }
 }
