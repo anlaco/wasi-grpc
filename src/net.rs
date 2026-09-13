@@ -1,6 +1,8 @@
 // Sockets TCP sobre WASI (wasi:sockets, target `wasm32-wasip2`), sobre los
-// que se monta el framing HTTP/2 de `h2`. I/O bloqueante: usa
-// `blocking_read` / `blocking_write_and_flush` — no hay runtime async.
+// que se monta el framing HTTP/2 de `h2`. I/O bloqueante sin runtime async,
+// pero **sin las variantes `blocking_*` de wasmtime**: esas abortan el guest
+// tras diez despertares espurios seguidos, y en Windows ocurre. La espera la
+// hacen `read_some` y `Sink::flush` con `subscribe()` + `poll`, sin tope.
 //
 // Los sockets WASI son no-bloqueantes por spec: las operaciones de control
 // (bind/listen/accept) pueden devolver `WouldBlock`, así que se espera con
@@ -152,9 +154,70 @@ pub(crate) trait Sink {
     fn write(&self, data: &[u8]) -> Result<(), Error>;
     /// Blocks until `check_write` would return more than 0.
     fn wait_ready(&self);
+    /// Starts flushing everything written since the last flush, without
+    /// waiting for it to complete.
+    fn start_flush(&self) -> Result<(), Error>;
     /// Flushes everything written since the last flush, once, and blocks
     /// until it completes.
-    fn flush(&self) -> Result<(), Error>;
+    ///
+    /// **Not `blocking_flush`.** wasmtime's `blocking_flush` waits with
+    /// `write_ready`, which traps with `max blocking attempts exceeded` after
+    /// ten wake-ups that find the stream still not writable
+    /// (`wasmtime-wasi-io` 47, `streams.rs`, `MAX_BLOCKING_ATTEMPTS`). A
+    /// readiness notification may be spurious — the code there says so — and
+    /// on Windows ten in a row happen often enough to take a guest down at
+    /// random (anvil's `ci-windows`). So the wait is ours: start the flush,
+    /// then poll until `check_write` opens, with no cap on spurious wakes.
+    fn flush(&self) -> Result<(), Error> {
+        self.start_flush()?;
+        loop {
+            match self.check_write()? {
+                0 => self.wait_ready(),
+                _ => return Ok(()),
+            }
+        }
+    }
+}
+
+/// A source `read_some` can pull bytes from. Abstracts over
+/// `wasi:io/streams` `input-stream` for the same reason `Sink` abstracts
+/// over the output side: so the waiting logic can be tested in native code.
+pub(crate) trait Source {
+    /// Bytes available right now, up to `max`, without blocking. An empty
+    /// result means nothing is ready yet — not end of stream, which is
+    /// `Err(Error::Closed)`.
+    fn read(&self, max: usize) -> Result<Vec<u8>, Error>;
+    /// Blocks until `read` may have something to return. May wake early.
+    fn wait_ready(&self);
+}
+
+/// Reads at least one byte, waiting as long as it takes.
+///
+/// **Not `blocking_read`.** wasmtime's `blocking_read` traps with `max
+/// blocking attempts exceeded` after ten wake-ups whose read comes back
+/// empty (`wasmtime-wasi-io` 47, `streams.rs`). Those wake-ups may be
+/// spurious, and on Windows ten in a row happen often enough to kill the
+/// guest mid-RPC — anvil's embedded executor trapped that way on
+/// `windows-latest`, intermittently. An empty read here just waits again.
+fn read_some(src: &impl Source, max: usize) -> Result<Vec<u8>, Error> {
+    loop {
+        let data = src.read(max)?;
+        if !data.is_empty() {
+            return Ok(data);
+        }
+        src.wait_ready();
+    }
+}
+
+impl Source for &InputStream {
+    fn read(&self, max: usize) -> Result<Vec<u8>, Error> {
+        InputStream::read(self, max as u64).map_err(from_stream)
+    }
+
+    fn wait_ready(&self) {
+        let p = self.subscribe();
+        poll(&[&p]);
+    }
 }
 
 impl Sink for &OutputStream {
@@ -173,8 +236,8 @@ impl Sink for &OutputStream {
         poll(&[&p]);
     }
 
-    fn flush(&self) -> Result<(), Error> {
-        self.blocking_flush().map_err(from_stream)
+    fn start_flush(&self) -> Result<(), Error> {
+        OutputStream::flush(self).map_err(from_stream)
     }
 }
 
@@ -246,7 +309,7 @@ impl OutputBuffer {
 }
 
 /// Conexión TCP bufferizada sobre WASI: lee frames HTTP/2 sin asumir que un
-/// `blocking_read` trae un frame completo (la red puede partir/juntar
+/// `read_some` trae un frame completo (la red puede partir/juntar
 /// envíos). Port del patrón de `grpc/conexion.ana`.
 ///
 /// **El orden de los campos importa.** Rust destruye los campos en orden de
@@ -273,7 +336,7 @@ impl Conn {
         }
     }
 
-    /// Lee exactamente `n` bytes, juntando del buffer y de `blocking_read`.
+    /// Lee exactamente `n` bytes, juntando del buffer y de `read_some`.
     ///
     /// **Suelta lo escrito antes de bloquearse.** Es el flush implícito en el
     /// que se apoya todo lo demás: nadie puede quedarse esperando una
@@ -283,13 +346,7 @@ impl Conn {
     pub fn read_exact(&mut self, n: usize) -> Result<Vec<u8>, Error> {
         self.flush()?;
         while self.buf.len() < n {
-            let mas = self
-                .is
-                .blocking_read((n - self.buf.len()) as u64)
-                .map_err(from_stream)?;
-            if mas.is_empty() {
-                return Err(Error::Eof);
-            }
+            let mas = read_some(&&self.is, n - self.buf.len())?;
             self.buf.extend_from_slice(&mas);
         }
         let datos: Vec<u8> = self.buf.drain(..n).collect();
@@ -372,10 +429,104 @@ mod tests {
             unreachable!("check_write siempre da permit > 0 en este fake");
         }
 
-        fn flush(&self) -> Result<(), Error> {
+        fn start_flush(&self) -> Result<(), Error> {
             *self.flushes.borrow_mut() += 1;
             Ok(())
         }
+    }
+
+    /// A `Source` that answers empty `spurious` times — a wake-up that found
+    /// nothing, as a readiness notification may be — before handing over
+    /// `data`. Counts how many times it was waited on.
+    struct SpuriousSource {
+        spurious: RefCell<u32>,
+        data: Vec<u8>,
+        waits: RefCell<u32>,
+    }
+
+    impl Source for SpuriousSource {
+        fn read(&self, max: usize) -> Result<Vec<u8>, Error> {
+            let mut left = self.spurious.borrow_mut();
+            if *left > 0 {
+                *left -= 1;
+                return Ok(Vec::new());
+            }
+            Ok(self.data[..max.min(self.data.len())].to_vec())
+        }
+
+        fn wait_ready(&self) {
+            *self.waits.borrow_mut() += 1;
+        }
+    }
+
+    /// A `Sink` whose flush takes `spurious` wake-ups to finish: `check_write`
+    /// stays at 0 that many times after `start_flush`.
+    struct SlowFlushSink {
+        spurious: RefCell<u32>,
+        waits: RefCell<u32>,
+    }
+
+    impl Sink for SlowFlushSink {
+        fn check_write(&self) -> Result<usize, Error> {
+            let mut left = self.spurious.borrow_mut();
+            if *left > 0 {
+                *left -= 1;
+                return Ok(0);
+            }
+            Ok(4096)
+        }
+
+        fn write(&self, _data: &[u8]) -> Result<(), Error> {
+            Ok(())
+        }
+
+        fn wait_ready(&self) {
+            *self.waits.borrow_mut() += 1;
+        }
+
+        fn start_flush(&self) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_read_survives_any_number_of_spurious_wake_ups() {
+        // wasmtime's blocking_read gives up and traps after ten of these; on
+        // Windows the embedded executor died that way at random. Fifty is
+        // well past that cap, and must still end in the data.
+        let src = SpuriousSource {
+            spurious: RefCell::new(50),
+            data: b"frame".to_vec(),
+            waits: RefCell::new(0),
+        };
+        assert_eq!(read_some(&src, 64).unwrap(), b"frame");
+        assert_eq!(*src.waits.borrow(), 50, "one wait per empty read");
+    }
+
+    #[test]
+    fn a_closed_source_is_an_error_not_an_endless_wait() {
+        struct Closed;
+        impl Source for Closed {
+            fn read(&self, _max: usize) -> Result<Vec<u8>, Error> {
+                Err(Error::Closed)
+            }
+            fn wait_ready(&self) {
+                unreachable!("a closed stream must not be waited on");
+            }
+        }
+        assert!(matches!(read_some(&Closed, 9), Err(Error::Closed)));
+    }
+
+    #[test]
+    fn a_flush_survives_any_number_of_spurious_wake_ups() {
+        // blocking_flush waits through write_ready, which has the same cap
+        // of ten as blocking_read.
+        let sink = SlowFlushSink {
+            spurious: RefCell::new(50),
+            waits: RefCell::new(0),
+        };
+        sink.flush().unwrap();
+        assert_eq!(*sink.waits.borrow(), 50);
     }
 
     #[test]
