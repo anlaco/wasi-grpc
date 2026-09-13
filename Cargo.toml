@@ -1,6 +1,6 @@
 [package]
 name = "wasi-grpc"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "Apache-2.0"
 description = "gRPC (HTTP/2 + protobuf) over raw WASI sockets, for wasm32-wasip2 under wasmtime"
