@@ -167,4 +167,9 @@ Dos cosas que costaron y conviene no re-descubrir:
 
 ## Licencia
 
+Copyright (C) 2026 Angel Laforga Olabarria (ANLACO). Ver [NOTICE](NOTICE).
+
 Apache-2.0. Ver [LICENSE](LICENSE).
+
+"ANLACO" y "Solder" son marcas: ver [TRADEMARKS.md](TRADEMARKS.md). Los textos de licencia están pendientes
+de revisión por un abogado de propiedad intelectual.
