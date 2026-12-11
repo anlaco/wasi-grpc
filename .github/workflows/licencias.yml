@@ -1,0 +1,29 @@
+# Comprueba las licencias: cada fichero declara la suya en REUSE.toml, y ninguna dependencia Rust trae copyleft fuerte
+# (deny.toml), que pasaría a quien enlace wasi-grpc. Corre en `pull_request`, con un token de solo lectura. Una
+# dependencia que no cumple se lista en el PR y no se cambia sin decidirlo.
+name: Licencias
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  reuse:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # v6.0.0
+      - uses: fsfe/reuse-action@676e2d560c9a403aa252096d99fcab3e1132b0f5
+
+  cargo-deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # v2.1.5; lee deny.toml.
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa
+        with:
+          command: check licenses

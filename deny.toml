@@ -1,0 +1,27 @@
+# Las licencias que pueden llevar las dependencias Rust de wasi-grpc (Apache-2.0), comprobadas por
+# `cargo deny check licenses` en .github/workflows/licencias.yml: permisivas y la MPL-2.0 (copyleft por fichero) y
+# nada de copyleft fuerte (GPL, AGPL, LGPL, que en Rust se enlaza estáticamente), que pasaría a quien enlace este
+# código. Pendiente de revisión por un abogado de propiedad intelectual.
+[graph]
+all-features = true
+
+[licenses]
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+confidence-threshold = 0.9
+unused-allowed-license = "allow"
